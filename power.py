@@ -26,7 +26,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-CARTELLA = Path(__file__).resolve().parent
+# Nell'eseguibile PyInstaller __file__ sta in una cartella temporanea, eliminata
+# alla chiusura: i dati vanno cercati e salvati accanto all'eseguibile.
+CARTELLA = Path(
+    sys.executable if getattr(sys, "frozen", False) else __file__
+).resolve().parent
 COLONNE = [
     "esercizio", "peso", "intensità", "serie", "ripetizioni", "recupero 1", "recupero 2",
 ]
