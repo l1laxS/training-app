@@ -10,12 +10,16 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QMessageBox,
     QPushButton,
     QVBoxLayout,
@@ -130,14 +134,136 @@ def formatta_tempo(secondi: int) -> str:
     return f"{secondi // 60}:{secondi % 60:02d}"
 
 
+# --- Impostazioni -----------------------------------------------------------
+
+
+@dataclass
+class Impostazioni:
+    """Cartelle scelte dall'utente, conservate tra un avvio e l'altro."""
+
+    cartella_schede: Path
+    cartella_sessioni: Path
+
+    @staticmethod
+    def _archivio() -> QSettings:
+        return QSettings(
+            QSettings.Format.IniFormat, QSettings.Scope.UserScope, "power", "power"
+        )
+
+    @classmethod
+    def carica(cls) -> "Impostazioni":
+        archivio = cls._archivio()
+        return cls(
+            Path(archivio.value("cartella_schede") or CARTELLA),
+            Path(archivio.value("cartella_sessioni") or CARTELLA / "sessioni"),
+        )
+
+    def salva(self) -> bool:
+        archivio = self._archivio()
+        archivio.setValue("cartella_schede", str(self.cartella_schede))
+        archivio.setValue("cartella_sessioni", str(self.cartella_sessioni))
+        archivio.sync()
+        return archivio.status() == QSettings.Status.NoError
+
+
 # --- Interfaccia ------------------------------------------------------------
 
 
+def scegli_scheda(cartella: Path, parent: QWidget | None = None) -> Path | None:
+    """L'unica scheda della cartella; se non è una sola, la fa scegliere."""
+    schede = list(cartella.glob("*.csv"))
+    if len(schede) == 1:
+        return schede[0]
+    scelta, _ = QFileDialog.getOpenFileName(
+        parent, "Apri scheda", str(cartella), "CSV (*.csv)"
+    )
+    return Path(scelta) if scelta else None
+
+
+def apri_scheda(percorso: Path, parent: QWidget | None = None) -> list[Esercizio] | None:
+    try:
+        return leggi_scheda(percorso)
+    except (OSError, ValueError) as errore:
+        QMessageBox.critical(parent, "Scheda non valida", f"{percorso}\n\n{errore}")
+        return None
+
+
+class FinestraImpostazioni(QDialog):
+    def __init__(self, impostazioni: Impostazioni, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.impostazioni = impostazioni
+        self.setWindowTitle("Impostazioni")
+        self.setMinimumWidth(640)
+
+        self.txt_schede = QLineEdit(str(impostazioni.cartella_schede))
+        self.txt_sessioni = QLineEdit(str(impostazioni.cartella_sessioni))
+        self.lbl_errore = QLabel()
+        self.lbl_errore.setWordWrap(True)
+        self.lbl_errore.setStyleSheet("color: #dc2626;")
+        self.lbl_errore.hide()
+
+        B = QDialogButtonBox.StandardButton
+        pulsanti = QDialogButtonBox(B.Save | B.Cancel)
+        pulsanti.button(B.Save).setText("Salva")
+        pulsanti.button(B.Cancel).setText("Annulla")
+        pulsanti.accepted.connect(self.accept)
+        pulsanti.rejected.connect(self.reject)
+
+        campi = QFormLayout()
+        campi.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        campi.addRow("Cartella schede:", self._riga(self.txt_schede))
+        campi.addRow("Cartella sessioni:", self._riga(self.txt_sessioni))
+        layout = QVBoxLayout(self)
+        layout.addLayout(campi)
+        layout.addWidget(self.lbl_errore)
+        layout.addWidget(pulsanti)
+
+    def _riga(self, campo: QLineEdit) -> QHBoxLayout:
+        sfoglia = QPushButton("Sfoglia…")
+        sfoglia.setAutoDefault(False)
+        sfoglia.clicked.connect(lambda: self._sfoglia(campo))
+        riga = QHBoxLayout()
+        riga.addWidget(campo, 1)
+        riga.addWidget(sfoglia)
+        return riga
+
+    def _sfoglia(self, campo: QLineEdit) -> None:
+        scelta = QFileDialog.getExistingDirectory(self, "Scegli cartella", campo.text())
+        if scelta:
+            campo.setText(scelta)
+
+    def _errore(self, testo: str) -> None:
+        self.lbl_errore.setText(testo)
+        self.lbl_errore.show()
+
+    def accept(self) -> None:
+        schede = Path(self.txt_schede.text().strip())
+        sessioni = Path(self.txt_sessioni.text().strip())
+        for nome, percorso in (("schede", schede), ("sessioni", sessioni)):
+            if not percorso.is_absolute():
+                self._errore(f"La cartella {nome} deve essere un percorso assoluto.")
+                return
+        if not schede.is_dir():
+            self._errore(f"La cartella schede non esiste: {schede}")
+            return
+        try:
+            sessioni.mkdir(parents=True, exist_ok=True)
+        except OSError as errore:
+            self._errore(f"Cartella sessioni non utilizzabile: {errore}")
+            return
+        nuove = Impostazioni(schede, sessioni)
+        if not nuove.salva():
+            self._errore("Impossibile salvare le impostazioni.")
+            return
+        self.impostazioni = nuove
+        super().accept()
+
+
 class Finestra(QWidget):
-    def __init__(self, esercizi: list[Esercizio], cartella_sessioni: Path):
+    def __init__(self, esercizi: list[Esercizio], impostazioni: Impostazioni):
         super().__init__()
         self.esercizi = esercizi
-        self.cartella_sessioni = cartella_sessioni
+        self.impostazioni = impostazioni
         self.indice = 0
         self.serie_fatte = 0  # nell'esercizio corrente
         self.registro: list[dict] = []
@@ -151,6 +277,15 @@ class Finestra(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
         self.resize(820, 680)
 
+        self.link_impostazioni = QLabel(
+            '<a href="#" style="color: white;">Impostazioni</a>',
+            alignment=Qt.AlignmentFlag.AlignRight,
+        )
+        self.link_impostazioni.setTextInteractionFlags(
+            Qt.TextInteractionFlag.LinksAccessibleByMouse
+            | Qt.TextInteractionFlag.LinksAccessibleByKeyboard
+        )
+        self.link_impostazioni.linkActivated.connect(self.apri_impostazioni)
         self.lbl_esercizio = self._etichetta(38, True)
         self.lbl_kg = self._etichetta(120, True)
         self.lbl_dettagli = self._etichetta(26)
@@ -168,6 +303,9 @@ class Finestra(QWidget):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(32, 24, 32, 32)
+        layout.addWidget(
+            self.link_impostazioni, alignment=Qt.AlignmentFlag.AlignRight
+        )
         layout.addWidget(self.lbl_esercizio)
         layout.addWidget(self.lbl_kg)
         layout.addWidget(self.lbl_dettagli)
@@ -191,16 +329,19 @@ class Finestra(QWidget):
         return etichetta
 
     def _sfondo(self, colore: str) -> None:
+        # Solo i figli diretti: i dialoghi mantengono lo stile di sistema.
         stile = f"""
             #finestra {{ background-color: {colore}; }}
-            QLabel {{ color: white; background: transparent; }}
-            QPushButton {{
+            #finestra > QLabel {{ color: white; background: transparent; }}
+            #finestra > QPushButton {{
                 font-size: 24px; font-weight: bold; padding: 22px;
                 border: none; border-radius: 12px;
                 background: white; color: #111827;
             }}
-            QPushButton:pressed {{ background: #d1d5db; }}
-            QPushButton:disabled {{ background: rgba(255,255,255,60); color: rgba(255,255,255,120); }}
+            #finestra > QPushButton:pressed {{ background: #d1d5db; }}
+            #finestra > QPushButton:disabled {{
+                background: rgba(255,255,255,60); color: rgba(255,255,255,120);
+            }}
         """
         if stile != self.styleSheet():
             self.setStyleSheet(stile)
@@ -248,13 +389,27 @@ class Finestra(QWidget):
         if not self.registro:
             return True
         try:
-            percorso = salva_sessione(self.registro, self.cartella_sessioni)
+            percorso = salva_sessione(self.registro, self.impostazioni.cartella_sessioni)
         except OSError as errore:
             QMessageBox.critical(self, "Salvataggio non riuscito", str(errore))
             return False
         self.salvato = True
         self.lbl_stato.setText(f"Salvato in {percorso.name}")
         return True
+
+    def apri_impostazioni(self) -> None:
+        dialogo = FinestraImpostazioni(self.impostazioni, self)
+        if dialogo.exec() != QDialog.DialogCode.Accepted:
+            return
+        precedenti, self.impostazioni = self.impostazioni, dialogo.impostazioni
+        iniziato = self.stato != "pronto" or self.indice > 0
+        if iniziato or self.impostazioni.cartella_schede == precedenti.cartella_schede:
+            return  # ad allenamento iniziato la nuova scheda vale dal prossimo avvio
+        percorso = scegli_scheda(self.impostazioni.cartella_schede, self)
+        esercizi = apri_scheda(percorso, self) if percorso else None
+        if esercizi:
+            self.esercizi = esercizi
+            self.aggiorna()
 
     # Visualizzazione
 
@@ -339,21 +494,17 @@ class Finestra(QWidget):
 
 def main() -> int:
     app = QApplication(sys.argv)
+    impostazioni = Impostazioni.carica()
     if len(sys.argv) > 1:
         percorso = Path(sys.argv[1])
     else:
-        percorso = CARTELLA / "scheda.csv"
-        if not percorso.exists():
-            scelto, _ = QFileDialog.getOpenFileName(None, "Apri scheda", "", "CSV (*.csv)")
-            if not scelto:
-                return 0
-            percorso = Path(scelto)
-    try:
-        esercizi = leggi_scheda(percorso)
-    except (OSError, ValueError) as errore:
-        QMessageBox.critical(None, "Scheda non valida", f"{percorso}\n\n{errore}")
+        percorso = scegli_scheda(impostazioni.cartella_schede)
+        if percorso is None:
+            return 0
+    esercizi = apri_scheda(percorso)
+    if esercizi is None:
         return 1
-    finestra = Finestra(esercizi, CARTELLA / "sessioni")
+    finestra = Finestra(esercizi, impostazioni)
     finestra.show()
     return app.exec()
 
