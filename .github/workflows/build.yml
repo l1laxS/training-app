@@ -3,6 +3,7 @@ name: Test e build
 on:
   push:
     branches: [main]
+    tags: ["**"]
   pull_request:
   workflow_dispatch:
 
@@ -67,3 +68,20 @@ jobs:
           name: power-windows
           path: dist/power.exe
           if-no-files-found: error
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: pyinstaller
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: power-windows
+      - name: Crea la release con l'exe
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" power.exe --verify-tag --generate-notes
