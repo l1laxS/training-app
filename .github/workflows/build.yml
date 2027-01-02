@@ -43,14 +43,21 @@ jobs:
       - name: Verifica che l'exe apra la finestra
         shell: pwsh
         run: |
-          $csv = Join-Path $env:RUNNER_TEMP "scheda.csv"
+          # Cartelle già configurate, così l'app arriva all'allenamento senza pop-up
+          $dati = "$env:RUNNER_TEMP/power".Replace("\", "/")
+          New-Item -ItemType Directory -Force "$dati/schede", "$dati/sessioni", "$env:APPDATA/power" | Out-Null
+          @(
+            "[General]"
+            "cartella_schede=$dati/schede"
+            "cartella_sessioni=$dati/sessioni"
+          ) | Set-Content -Encoding utf8 "$env:APPDATA/power/power.ini"
           @(
             "esercizio, peso, intensità, serie, ripetizioni, recupero 1, recupero 2"
             "panca, 80, 100, 1, 5, 3:00, 5:00"
-          ) | Set-Content -Encoding utf8 $csv
+          ) | Set-Content -Encoding utf8 "$dati/schede/scheda.csv"
           # Senza Python nel PATH: l'exe deve bastare a se stesso
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
-          Start-Process dist\power.exe -ArgumentList "`"$csv`""
+          Start-Process dist\power.exe
           $titoli = @()
           foreach ($i in 1..60) {
             Start-Sleep -Seconds 1

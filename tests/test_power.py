@@ -6,6 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
 from PySide6.QtCore import QSettings
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import power
@@ -49,8 +50,12 @@ def orologio(monkeypatch):
 
 @pytest.fixture
 def finestra(app, scheda, tmp_path, orologio):
-    impostazioni = power.Impostazioni(scheda.parent, tmp_path / "sessioni")
-    return power.Finestra(power.leggi_scheda(scheda), impostazioni)
+    (tmp_path / "sessioni").mkdir()
+    finestra = power.Finestra(
+        power.Impostazioni(scheda.parent, tmp_path / "sessioni")
+    )
+    finestra.avvia()
+    return finestra
 
 
 def fai_serie(finestra):
@@ -150,10 +155,10 @@ def test_salvataggio_non_sovrascrive(tmp_path):
 # Impostazioni
 
 
-def test_impostazioni_predefinite():
-    assert power.Impostazioni.carica() == power.Impostazioni(
-        power.CARTELLA, power.CARTELLA / "sessioni"
-    )
+def test_nessuna_cartella_predefinita():
+    impostazioni = power.Impostazioni.carica()
+    assert impostazioni == power.Impostazioni(None, None)
+    assert not impostazioni.complete()
 
 
 def test_impostazioni_salvate(app, tmp_path):
@@ -165,16 +170,109 @@ def test_impostazioni_salvate(app, tmp_path):
     assert power.Impostazioni.carica() == power.Impostazioni(tmp_path, tmp_path / "nuova")
 
 
-@pytest.mark.parametrize("schede", ["", "relativa"])
-def test_impostazioni_solo_percorsi_assoluti(app, tmp_path, schede):
+@pytest.mark.parametrize(
+    ("schede", "messaggio"), [("", "Scegli la cartella"), ("relativa", "assoluto")]
+)
+def test_impostazioni_non_valide(app, tmp_path, schede, messaggio):
     prima = power.Impostazioni.carica()
     dialogo = power.FinestraImpostazioni(prima)
     dialogo.txt_schede.setText(schede)
     dialogo.txt_sessioni.setText(str(tmp_path))
     dialogo.accept()
-    assert "assoluto" in dialogo.lbl_errore.text()
+    assert messaggio in dialogo.lbl_errore.text()
     assert power.Impostazioni.carica() == prima
 
 
 def test_unica_scheda_aperta_senza_chiedere(scheda):
     assert power.scegli_scheda(scheda.parent) == scheda
+
+
+# Schermata iniziale
+
+
+@pytest.fixture
+def configura(monkeypatch):
+    """Sostituisce il pop-up: salva le cartelle date, o annulla se mancano."""
+
+    def imposta(*cartelle):
+        aperture = []
+
+        def exec_(dialogo):
+            aperture.append(dialogo)
+            if cartelle:
+                dialogo.txt_schede.setText(str(cartelle[0]))
+                dialogo.txt_sessioni.setText(str(cartelle[1]))
+                dialogo.accept()
+            return dialogo.result()
+
+        monkeypatch.setattr(power.FinestraImpostazioni, "exec", exec_)
+        return aperture
+
+    return imposta
+
+
+def test_senza_cartelle_chiede_la_configurazione(app, scheda, tmp_path, configura):
+    finestra = power.Finestra(power.Impostazioni.carica())
+    assert finestra.stato == "iniziale" and finestra.btn_termina.isHidden()
+
+    aperture = configura()  # l'utente annulla: non si può iniziare
+    finestra.avvia()
+    assert len(aperture) == 1 and finestra.stato == "iniziale"
+    assert finestra.btn_serie.text() == "CONFIGURA CARTELLE"
+
+    configura(scheda.parent, tmp_path / "sessioni")
+    finestra.btn_serie.click()
+    assert finestra.stato == "pronto" and finestra.lbl_kg.text() == "80 kg"
+    assert not finestra.btn_termina.isHidden()
+
+
+@pytest.mark.parametrize("mancante", ["schede", "sessioni"])
+def test_cartella_mancante_richiede_la_configurazione(
+    app, scheda, tmp_path, configura, mancante
+):
+    cartelle = {"schede": scheda.parent, "sessioni": tmp_path}
+    cartelle[mancante] = tmp_path / "eliminata"
+    aperture = configura()
+    finestra = power.Finestra(
+        power.Impostazioni(cartelle["schede"], cartelle["sessioni"])
+    )
+    finestra.avvia()
+    assert len(aperture) == 1 and finestra.stato == "iniziale"
+
+
+def test_cartelle_configurate_non_chiede_nulla(finestra):
+    assert finestra.stato == "pronto" and finestra.lbl_kg.text() == "80 kg"
+
+
+def test_scheda_annullata_resta_sulla_schermata_iniziale(app, tmp_path, monkeypatch):
+    monkeypatch.setattr(power, "scegli_scheda", lambda *_: None)
+    finestra = power.Finestra(power.Impostazioni(tmp_path, tmp_path))
+    finestra.avvia()
+    assert finestra.stato == "iniziale"
+    assert finestra.btn_serie.text() == "APRI SCHEDA"
+
+
+def test_scheda_da_riga_di_comando(app, scheda, tmp_path):
+    finestra = power.Finestra(power.Impostazioni(tmp_path, tmp_path), scheda)
+    finestra.avvia()
+    assert finestra.stato == "pronto"
+
+
+def test_popup_solo_con_finestra_attiva(app, configura, monkeypatch):
+    finestra = power.Finestra(power.Impostazioni.carica())
+    attiva_all_apertura = []
+    avvia = finestra.avvia
+    monkeypatch.setattr(
+        finestra,
+        "avvia",
+        lambda: (attiva_all_apertura.append(finestra.isActiveWindow()), avvia()),
+    )
+    aperture = configura()
+    app.processEvents()
+    assert not aperture  # finestra non ancora mostrata
+
+    finestra.show()
+    finestra.activateWindow()
+    QTest.qWait(100)
+    assert attiva_all_apertura == [True] and len(aperture) == 1
+    finestra.close()

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, Qt, QTimer
+from PySide6.QtCore import QEvent, QSettings, Qt, QTimer
 from PySide6.QtWidgets import (
     QApplication,
     QDialog,
@@ -26,11 +26,6 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# Nell'eseguibile PyInstaller __file__ sta in una cartella temporanea, eliminata
-# alla chiusura: i dati vanno cercati e salvati accanto all'eseguibile.
-CARTELLA = Path(
-    sys.executable if getattr(sys, "frozen", False) else __file__
-).resolve().parent
 COLONNE = [
     "esercizio", "peso", "intensità", "serie", "ripetizioni", "recupero 1", "recupero 2",
 ]
@@ -145,8 +140,12 @@ def formatta_tempo(secondi: int) -> str:
 class Impostazioni:
     """Cartelle scelte dall'utente, conservate tra un avvio e l'altro."""
 
-    cartella_schede: Path
-    cartella_sessioni: Path
+    cartella_schede: Path | None = None
+    cartella_sessioni: Path | None = None
+
+    def complete(self) -> bool:
+        cartelle = (self.cartella_schede, self.cartella_sessioni)
+        return all(c is not None and c.is_dir() for c in cartelle)
 
     @staticmethod
     def _archivio() -> QSettings:
@@ -157,9 +156,10 @@ class Impostazioni:
     @classmethod
     def carica(cls) -> "Impostazioni":
         archivio = cls._archivio()
+        schede = archivio.value("cartella_schede")
+        sessioni = archivio.value("cartella_sessioni")
         return cls(
-            Path(archivio.value("cartella_schede") or CARTELLA),
-            Path(archivio.value("cartella_sessioni") or CARTELLA / "sessioni"),
+            Path(schede) if schede else None, Path(sessioni) if sessioni else None
         )
 
     def salva(self) -> bool:
@@ -199,8 +199,8 @@ class FinestraImpostazioni(QDialog):
         self.setWindowTitle("Impostazioni")
         self.setMinimumWidth(640)
 
-        self.txt_schede = QLineEdit(str(impostazioni.cartella_schede))
-        self.txt_sessioni = QLineEdit(str(impostazioni.cartella_sessioni))
+        self.txt_schede = QLineEdit(str(impostazioni.cartella_schede or ""))
+        self.txt_sessioni = QLineEdit(str(impostazioni.cartella_sessioni or ""))
         self.lbl_errore = QLabel()
         self.lbl_errore.setWordWrap(True)
         self.lbl_errore.setStyleSheet("color: #dc2626;")
@@ -241,12 +241,16 @@ class FinestraImpostazioni(QDialog):
         self.lbl_errore.show()
 
     def accept(self) -> None:
-        schede = Path(self.txt_schede.text().strip())
-        sessioni = Path(self.txt_sessioni.text().strip())
-        for nome, percorso in (("schede", schede), ("sessioni", sessioni)):
-            if not percorso.is_absolute():
+        testo_schede = self.txt_schede.text().strip()
+        testo_sessioni = self.txt_sessioni.text().strip()
+        for nome, testo in (("schede", testo_schede), ("sessioni", testo_sessioni)):
+            if not testo:
+                self._errore(f"Scegli la cartella {nome}.")
+                return
+            if not Path(testo).is_absolute():
                 self._errore(f"La cartella {nome} deve essere un percorso assoluto.")
                 return
+        schede, sessioni = Path(testo_schede), Path(testo_sessioni)
         if not schede.is_dir():
             self._errore(f"La cartella schede non esiste: {schede}")
             return
@@ -264,17 +268,19 @@ class FinestraImpostazioni(QDialog):
 
 
 class Finestra(QWidget):
-    def __init__(self, esercizi: list[Esercizio], impostazioni: Impostazioni):
+    def __init__(self, impostazioni: Impostazioni, scheda: Path | None = None):
         super().__init__()
-        self.esercizi = esercizi
         self.impostazioni = impostazioni
+        self.scheda = scheda  # se assente, si cerca nella cartella delle schede
+        self.esercizi: list[Esercizio] = []
         self.indice = 0
         self.serie_fatte = 0  # nell'esercizio corrente
         self.registro: list[dict] = []
-        self.stato = "pronto"  # pronto | serie | recupero | fine
+        self.stato = "iniziale"  # iniziale | pronto | serie | recupero | fine
         self.inizio = 0.0
         self.recuperi: list[int] = []
         self.salvato = False
+        self.attivata = False
 
         self.setWindowTitle("Power")
         self.setObjectName("finestra")
@@ -352,7 +358,42 @@ class Finestra(QWidget):
 
     # Azioni
 
+    def changeEvent(self, evento) -> None:
+        # I pop-up iniziali si aprono solo quando la finestra è diventata attiva.
+        if (
+            evento.type() == QEvent.Type.ActivationChange
+            and self.isActiveWindow()
+            and not self.attivata
+        ):
+            self.attivata = True
+            QTimer.singleShot(0, self._avvio_automatico)
+        super().changeEvent(evento)
+
+    def _avvio_automatico(self) -> None:
+        # Un clic sul pulsante può aver già aperto un pop-up o la scheda.
+        if self.stato == "iniziale" and not QApplication.activeModalWidget():
+            self.avvia()
+
+    def avvia(self) -> None:
+        """Dalla schermata iniziale all'allenamento: prima le cartelle, poi la scheda."""
+        if self.impostazioni.complete():
+            self.carica_scheda()
+        else:
+            self.apri_impostazioni()
+
+    def carica_scheda(self) -> None:
+        percorso = self.scheda or scegli_scheda(self.impostazioni.cartella_schede, self)
+        self.scheda = None
+        esercizi = apri_scheda(percorso, self) if percorso else None
+        if esercizi:
+            self.esercizi = esercizi
+            self.stato = "pronto"
+        self.aggiorna()
+
     def premi_serie(self) -> None:
+        if self.stato == "iniziale":
+            self.avvia()
+            return
         if self.stato == "fine":
             self.close()
             return
@@ -406,18 +447,28 @@ class Finestra(QWidget):
         if dialogo.exec() != QDialog.DialogCode.Accepted:
             return
         precedenti, self.impostazioni = self.impostazioni, dialogo.impostazioni
-        iniziato = self.stato != "pronto" or self.indice > 0
-        if iniziato or self.impostazioni.cartella_schede == precedenti.cartella_schede:
-            return  # ad allenamento iniziato la nuova scheda vale dal prossimo avvio
-        percorso = scegli_scheda(self.impostazioni.cartella_schede, self)
-        esercizi = apri_scheda(percorso, self) if percorso else None
-        if esercizi:
-            self.esercizi = esercizi
-            self.aggiorna()
+        cambiata = self.impostazioni.cartella_schede != precedenti.cartella_schede
+        non_iniziato = self.stato == "pronto" and self.indice == 0
+        # Ad allenamento iniziato la nuova scheda vale dal prossimo avvio.
+        if self.stato == "iniziale" or (non_iniziato and cambiata):
+            self.carica_scheda()
 
     # Visualizzazione
 
     def aggiorna(self) -> None:
+        self.btn_termina.setVisible(self.stato not in ("iniziale", "fine"))
+        if self.stato == "iniziale":
+            complete = self.impostazioni.complete()
+            self.lbl_esercizio.setText("Benvenuto in")
+            self.lbl_kg.setText("Power")
+            self.lbl_dettagli.setText(
+                "Scegli la scheda per iniziare"
+                if complete
+                else "Per iniziare, scegli le cartelle di schede e sessioni"
+            )
+            self.btn_serie.setText("APRI SCHEDA" if complete else "CONFIGURA CARTELLE")
+            self._sfondo(COLORE_PRONTO)
+            return
         if self.stato == "fine":
             self.lbl_esercizio.setText("Allenamento completato")
             self.lbl_kg.setText(str(len(self.registro)))
@@ -428,7 +479,6 @@ class Finestra(QWidget):
                 self.lbl_stato.setText("Non salvato: chiudi per riprovare")
             self.lbl_timer.clear()
             self.btn_serie.setText("CHIUDI")
-            self.btn_termina.hide()
             self._sfondo(COLORE_PRONTO)
             return
 
@@ -498,18 +548,11 @@ class Finestra(QWidget):
 
 def main() -> int:
     app = QApplication(sys.argv)
-    impostazioni = Impostazioni.carica()
-    if len(sys.argv) > 1:
-        percorso = Path(sys.argv[1])
-    else:
-        percorso = scegli_scheda(impostazioni.cartella_schede)
-        if percorso is None:
-            return 0
-    esercizi = apri_scheda(percorso)
-    if esercizi is None:
-        return 1
-    finestra = Finestra(esercizi, impostazioni)
+    scheda = Path(sys.argv[1]) if len(sys.argv) > 1 else None
+    finestra = Finestra(Impostazioni.carica(), scheda)
     finestra.show()
+    finestra.raise_()
+    finestra.activateWindow()
     return app.exec()
 
 
